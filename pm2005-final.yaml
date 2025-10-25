@@ -1,0 +1,171 @@
+esphome:
+  name: esp32-air-quality
+  friendly_name: ESP32 Air Quality Monitor
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+# Enable logging
+logger:
+  level: DEBUG
+
+# Enable Home Assistant API
+api:
+
+# Enable OTA updates
+#ota:
+
+# WiFi configuration
+wifi:
+  ssid: 
+  password: 
+  power_save_mode: none
+
+# Global variables to store sensor states
+globals:
+  - id: pm25_value
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+  
+  - id: pm10_value
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+    
+  - id: last_measurement_time
+    type: unsigned long
+    restore_value: no
+    initial_value: '0'
+    
+  - id: measurement_state
+    type: int
+    restore_value: no
+    initial_value: '0'  # 0=idle, 1=waiting_for_measurement, 2=reading_data
+    
+  - id: response_buffer
+    type: std::vector<uint8_t>
+    restore_value: no
+
+# UART configuration for PM2005
+uart:
+  id: uart_bus
+  tx_pin: GPIO17   # ESP32 TX → Sensor RX (pin 7)
+  rx_pin: GPIO16   # ESP32 RX → Sensor TX (pin 6)
+  baud_rate: 9600
+  debug:
+    direction: RX
+    dummy_receiver: true
+    after:
+      bytes: 20  # PM2005 response is 20 bytes
+    sequence:
+      - lambda: |-
+          // Store received data in global buffer
+          id(response_buffer) = bytes;
+          
+          // Only process if we're in reading state and have 20 bytes
+          if (id(measurement_state) == 2 && bytes.size() == 20) {
+            // Check start byte
+            if (bytes[0] == 0x16) {
+              // Verify checksum
+              uint16_t sum = 0;
+              for (int i = 0; i < 19; i++) {
+                sum += bytes[i];
+              }
+              uint8_t checksum = 256 - (sum & 0xFF);
+              
+              if (checksum == bytes[19]) {
+                // Parse PM2.5 (bytes 3-6) and PM10 (bytes 7-10)
+                // Sensor sends data as 32-bit big-endian integers in µg/m³
+                uint32_t pm25 = ((uint32_t)bytes[3] << 24) | ((uint32_t)bytes[4] << 16) | 
+                                ((uint32_t)bytes[5] << 8) | bytes[6];
+                uint32_t pm10 = ((uint32_t)bytes[7] << 24) | ((uint32_t)bytes[8] << 16) | 
+                                ((uint32_t)bytes[9] << 8) | bytes[10];
+                
+                ESP_LOGI("pm2005", "PM2.5: %u µg/m³, PM10: %u µg/m³", pm25, pm10);
+                
+                // Update global variables
+                id(pm25_value) = pm25;
+                id(pm10_value) = pm10;
+                
+                // Publish to sensors
+                id(pm25_sensor).publish_state(pm25);
+                id(pm10_sensor).publish_state(pm10);
+                
+                // Return to idle
+                id(measurement_state) = 0;
+              } else {
+                ESP_LOGW("pm2005", "Checksum mismatch - expected: 0x%02X, got: 0x%02X", checksum, bytes[19]);
+                id(measurement_state) = 0;
+              }
+            } else {
+              ESP_LOGW("pm2005", "Invalid start byte: 0x%02X", bytes[0]);
+              id(measurement_state) = 0;
+            }
+          }
+
+# Interval to manage measurement cycle (send commands)
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          static uint8_t open_cmd[] = {0x11, 0x03, 0x0C, 0x02, 0x1E, 0xC0};
+          static uint8_t read_cmd[] = {0x11, 0x02, 0x0B, 0x01, 0xE1};
+          unsigned long now = millis();
+          
+          // State machine for measurement cycle
+          if (id(measurement_state) == 0) {
+            // Idle - check if 30 seconds have passed
+            if (now - id(last_measurement_time) >= 30000 || id(last_measurement_time) == 0) {
+              ESP_LOGD("pm2005", "Starting measurement cycle");
+              // Send open measurement command
+              id(uart_bus).write_array(open_cmd, 6);
+              id(uart_bus).flush();
+              id(measurement_state) = 1;
+              id(last_measurement_time) = now;
+            }
+          }
+          else if (id(measurement_state) == 1) {
+            // Waiting for measurement to complete (38 seconds)
+            if (now - id(last_measurement_time) >= 38000) {
+              ESP_LOGD("pm2005", "Requesting measurement data");
+              // Send read measurement command
+              id(uart_bus).write_array(read_cmd, 5);
+              id(uart_bus).flush();
+              id(measurement_state) = 2;
+              id(last_measurement_time) = now;
+            }
+          }
+          else if (id(measurement_state) == 2) {
+            // Reading data - timeout after 3 seconds if no response
+            if (now - id(last_measurement_time) >= 3000) {
+              ESP_LOGW("pm2005", "Timeout waiting for sensor response");
+              id(measurement_state) = 0;
+            }
+          }
+
+# Template sensors to display values
+# IMPORTANT: PM2005 sends values as integers in µg/m³
+# No sub-integer precision - accuracy_decimals: 0 is most appropriate
+sensor:
+  - platform: template
+    name: "Particulate Matter <2.5µm"
+    id: pm25_sensor
+    unit_of_measurement: "µg/m³"
+    accuracy_decimals: 0  # Sensor sends whole numbers only
+    icon: "mdi:air-filter"
+    device_class: "pm25"
+    state_class: "measurement"
+    update_interval: never
+    
+  - platform: template
+    name: "Particulate Matter <10.0µm"
+    id: pm10_sensor
+    unit_of_measurement: "µg/m³"
+    accuracy_decimals: 0  # Sensor sends whole numbers only
+    icon: "mdi:air-filter"
+    device_class: "pm10"
+    state_class: "measurement"
+    update_interval: never
